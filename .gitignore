@@ -1,0 +1,9 @@
+build/
+*.o
+*.a
+*.so
+
+# Copied from the engine by `make ffi` — the canonical header lives in
+# sawabona/sawabona-proof-ffi/include/. A committed copy goes stale silently
+# when the ABI changes.
+include/sawabona_proof.h
