@@ -7,3 +7,10 @@ build/
 # sawabona/sawabona-proof-ffi/include/. A committed copy goes stale silently
 # when the ABI changes.
 include/sawabona_proof.h
+
+# The prebuilt kernel, fetched by scripts/fetch-ffi.sh; only its SHA256SUMS pin
+# in third_party/ is committed.
+third_party/sawabona-proof-ffi/
+third_party/.fetch-ffi.*
+# Release archives (make dist)
+dist/

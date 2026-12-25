@@ -2,14 +2,38 @@
 #
 # Links the shared proof kernel through its C ABI (libsawabona_proof_ffi) plus
 # libcurl (HTTP), libcjson (JSON) and libsodium (Ed25519 verify for the signed
-# entitlement). The kernel lib is built from the `sawabona` repository beside this one;
-# override the paths if your checkout differs.
+# entitlement).
+#
+# Where the kernel comes from, FFI_FROM:
+#   release (default)  the prebuilt sawabona-proof-ffi-v$(FFI_VERSION) release,
+#                      fetched and checked by scripts/fetch-ffi.sh into
+#                      $(FFI_PREFIX) (third_party/sawabona-proof-ffi)
+#   local              an already extracted release archive at $(FFI_PREFIX),
+#                      used as it is
+#   engine             built with cargo from the `sawabona` checkout at
+#                      $(SAWABONA_FFI_DIR), as before the kernel was released
+# FFI_LIBDIR and FFI_INCDIR can still be set directly.
 
+SDK_VERSION      := $(shell cat VERSION)
+FFI_VERSION      ?= 0.1.0
+FFI_FROM         ?= release
+FFI_PREFIX       ?= third_party/sawabona-proof-ffi
+# The engine checkout. The tests read the conformance vectors and the offline
+# token KAT from it whatever FFI_FROM says; FFI_FROM=engine also builds the
+# kernel there.
 SAWABONA_FFI_DIR ?= ../sawabona
+ifeq ($(FFI_FROM),engine)
 # The engine's own target directory: its dependencies are already compiled
 # there, and /tmp is often a small tmpfs that a Rust build fills.
 FFI_TARGET       ?= $(abspath $(SAWABONA_FFI_DIR))/target
 FFI_LIBDIR       ?= $(FFI_TARGET)/release
+FFI_INCDIR       ?= $(SAWABONA_FFI_DIR)/sawabona-proof-ffi/include
+else ifneq ($(filter release local,$(FFI_FROM)),)
+FFI_LIBDIR       ?= $(abspath $(FFI_PREFIX))/lib
+FFI_INCDIR       ?= $(abspath $(FFI_PREFIX))/include
+else
+$(error FFI_FROM must be release, local or engine, not '$(FFI_FROM)')
+endif
 
 CC      ?= cc
 CFLAGS  ?= -std=c11 -Wall -Wextra -O2 -Iinclude
@@ -22,18 +46,23 @@ BUILD := build
 # GCC 12's ASan can spin forever under this kernel's high mmap ASLR entropy, so ASan binaries run with ASLR off where setarch allows it.
 ASAN_RUN := $(shell setarch $$(uname -m) -R true >/dev/null 2>&1 && echo "setarch $$(uname -m) -R")
 
-.PHONY: all ffi test test-trust test-offline test-lock test-guard test-replay test-quota test-identity test-url test-transport test-leak test-revocation test-b64 test-token test-ubsan clean
+.PHONY: all ffi dist consumer-smoke test test-trust test-offline test-lock test-guard test-replay test-quota test-identity test-url test-transport test-leak test-revocation test-b64 test-token test-ubsan clean
 all: $(BUILD)/libsawabona.a
 
-# Build the kernel C ABI (cdylib + staticlib) from the sawabona repository.
+# Get the kernel C ABI (shared + static library, header): the checked release
+# archive by default, or a cargo build in the sawabona repository.
 ffi:
 	mkdir -p include
+ifeq ($(FFI_FROM),release)
+	scripts/fetch-ffi.sh $(FFI_VERSION) $(FFI_PREFIX)
+else ifeq ($(FFI_FROM),engine)
 	cd $(SAWABONA_FFI_DIR) && CARGO_TARGET_DIR=$(FFI_TARGET) cargo build --release -p sawabona-proof-ffi
+endif
 	# The header is the engine's, not ours. Six SDKs used to keep private
 	# copies of it and every one of them went stale together when the ABI
 	# changed: C compares no signatures across a shared object, so a stale
 	# header links cleanly and passes arguments into the wrong slots.
-	cp $(SAWABONA_FFI_DIR)/sawabona-proof-ffi/include/sawabona_proof.h include/
+	cp $(FFI_INCDIR)/sawabona_proof.h include/
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -248,5 +277,16 @@ test: ffi $(BUILD)/test_trust_anchor $(BUILD)/test_transport_guards $(BUILD)/tes
 	ASAN_OPTIONS=detect_leaks=1 $(ASAN_RUN) $(BUILD)/test_validate_leak
 	ASAN_OPTIONS=detect_leaks=1 $(ASAN_RUN) $(BUILD)/test_offline_token $(OFFLINE_KAT) README.md
 
+# The release archive for this machine, under dist/: the SDK's header and
+# static library, the kernel's header and libraries, a pkg-config file and a
+# CMake package. Packs the fetched release kernel only (FFI_FROM=release).
+dist: ffi all
+	scripts/package.sh $(SDK_VERSION) $(FFI_PREFIX)
+
+# Extracts the archive in a clean directory and builds examples/ against it
+# with pkg-config and with CMake, the commands the README gives.
+consumer-smoke:
+	scripts/consumer-smoke.sh dist/sawabona-sdk-c-$(SDK_VERSION)-*.tar.gz
+
 clean:
-	rm -rf $(BUILD)
+	rm -rf $(BUILD) dist

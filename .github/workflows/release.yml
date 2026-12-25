@@ -1,0 +1,218 @@
+name: Release
+
+# Release archives of the C SDK, one per platform, with the proof kernel
+# prebuilt inside (the sawabona-proof-ffi release of kionowo/sawabona, fetched
+# and checked against the SHA256SUMS pinned in third_party/), a SHA256SUMS over
+# them, and a GitHub release. There is no registry to publish to.
+#
+# Triggers:
+#   - push of a `v<version>` tag  → build, test, pack, consumer smoke, release
+#   - manual dispatch             → the same without the release by default;
+#     with build_only=false on a tag ref it also releases
+#
+# The archives' layout and the consumer commands are in README.md ("Install
+# from the release archive") and docs/RELEASE-NOTES-<version>.md.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      build_only:
+        description: 'True builds, tests, packs and smoke-tests the archives, uploaded as workflow artifacts only. False also creates the GitHub release; it needs the run started from a v* tag.'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+# A release that is half uploaded cannot simply be run again, so two never
+# overlap, and the one already running is never the one cancelled.
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    name: Resolve the version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      ffi_version: ${{ steps.version.outputs.ffi_version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # VERSION is the SDK's version; a tag must name it, and its release
+      # notes must exist. FFI_VERSION in the Makefile is the kernel release.
+      - name: The tag names VERSION
+        id: version
+        run: |
+          set -euo pipefail
+          version="$(cat VERSION)"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::VERSION is not MAJOR.MINOR.PATCH: $version"; exit 1; }
+          if [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::tag $GITHUB_REF_NAME does not name VERSION $version"; exit 1
+          fi
+          [[ -f "docs/RELEASE-NOTES-$version.md" ]] || { echo "::error::no docs/RELEASE-NOTES-$version.md"; exit 1; }
+          ffi="$(sed -n 's/^FFI_VERSION *?= *\([0-9.]*\) *$/\1/p' Makefile)"
+          [[ -n "$ffi" ]] || { echo "::error::no FFI_VERSION in the Makefile"; exit 1; }
+          [[ -s "third_party/sawabona-proof-ffi-$ffi.SHA256SUMS" ]] || { echo "::error::no pinned SHA256SUMS for sawabona-proof-ffi $ffi"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "ffi_version=$ffi" >> "$GITHUB_OUTPUT"
+          echo "sawabona-sdk-c $version, sawabona-proof-ffi $ffi"
+
+  build:
+    name: build (${{ matrix.target }})
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      FFI_VERSION: ${{ needs.version.outputs.ffi_version }}
+    steps:
+      # Side by side, as on a developer's machine: the Makefile finds the
+      # engine checkout at ../sawabona.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: sawabona-sdk-c
+          persist-credentials: false
+
+      # Only the test data: the shared conformance vectors and the offline
+      # token KAT, at the commit the kernel release was built from.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: kionowo/sawabona
+          ref: sawabona-proof-ffi-v${{ needs.version.outputs.ffi_version }}
+          path: sawabona
+          persist-credentials: false
+          sparse-checkout: |
+            tests/conformance/sawabona-sdk
+            docs/security
+
+      - name: Install the build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends pkg-config libcurl4-openssl-dev libcjson-dev libsodium-dev
+
+      - name: Stamp the build with the commit time
+        working-directory: sawabona-sdk-c
+        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+
+      # scripts/fetch-ffi.sh: the release's SHA256SUMS must be the pinned copy,
+      # the archive must match it.
+      - name: Fetch the kernel release (checked)
+        working-directory: sawabona-sdk-c
+        run: make ffi FFI_VERSION="$FFI_VERSION"
+
+      - name: Test
+        working-directory: sawabona-sdk-c
+        run: make test test-conformance
+
+      - name: Pack
+        working-directory: sawabona-sdk-c
+        run: |
+          set -euo pipefail
+          make dist
+          archive="dist/sawabona-sdk-c-$VERSION-${{ matrix.target }}.tar.gz"
+          [[ -f "$archive" ]] || { echo "::error::$archive was not produced"; ls dist; exit 1; }
+          {
+            echo "### ${{ matrix.target }}"
+            echo
+            echo "    $(basename "$archive")  $(wc -c < "$archive") bytes"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sdk-c-${{ matrix.target }}
+          path: sawabona-sdk-c/dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 30
+
+  smoke:
+    name: consumer smoke (${{ matrix.target }})
+    needs: [version, build]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      # The script only; the archive is built against nothing from this tree.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sdk-c-${{ matrix.target }}
+          path: dist
+      # A consumer's machine: the three libraries, pkg-config, cmake (on the
+      # runner image) and a C compiler; no Rust, no engine checkout.
+      - name: Install the consumer's dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends pkg-config libcurl4-openssl-dev libcjson-dev libsodium-dev
+      - name: Extract in a clean directory, build and run the example
+        run: bash scripts/consumer-smoke.sh "dist/sawabona-sdk-c-${{ needs.version.outputs.version }}-${{ matrix.target }}.tar.gz"
+
+  release:
+    name: GitHub release
+    needs: [version, build, smoke]
+    # A pushed tag releases; a manual run releases only when asked to and only
+    # from a tag (the version job has checked the tag names VERSION).
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') &&
+      (github.event_name == 'push' || inputs.build_only == false)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # A manual gate before anything is public, once the environment has
+    # required reviewers (Settings > Environments > release).
+    environment: release
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: sdk-c-*
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          count=$(find . -maxdepth 1 -type f | wc -l)
+          [[ "$count" -eq 2 ]] || { echo "expected 2 archives, got $count:"; find . -type f; exit 1; }
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create the release
+        run: |
+          set -euo pipefail
+          gh release create "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "sawabona-sdk-c $VERSION" \
+            --notes-file "docs/RELEASE-NOTES-$VERSION.md" \
+            dist/*

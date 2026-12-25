@@ -8,40 +8,137 @@ SDK runs — so proofs are byte-identical by construction. This SDK
 adds the client layer: online-first validation, usage tracking with offline
 fallback, a local quota check, and an HMAC-sealed token cache.
 
-## Dependencies
+## Install from the release archive
 
-- `libsawabona_proof_ffi`, built from the `sawabona` repository by `make ffi` (`cargo build -p sawabona-proof-ffi --release`), so a Rust toolchain
-- [libcurl](https://curl.se/libcurl/) — HTTP
-- [cJSON](https://github.com/DaveGamble/cJSON) — JSON
-- [libsodium](https://libsodium.org/) — Ed25519 entitlement verification
+Each [GitHub release](https://github.com/kionowo/sawabona-sdk-c/releases)
+carries one archive per platform, `sawabona-sdk-c-<version>-<target>.tar.gz`,
+and a `SHA256SUMS` over all of them. An archive holds this SDK's header and
+static library, the proof kernel's header with its shared and static libraries
+(the [`sawabona-proof-ffi`](https://github.com/kionowo/sawabona/releases/tag/sawabona-proof-ffi-v0.1.0)
+release, as published), a `pkg-config` file and a CMake package. It is not on
+any package registry.
 
-A C11 compiler and `pkg-config`, which the Makefile asks for the three libraries.
+The SDK needs three system libraries at build and run time: libcurl, cJSON and
+libsodium. On Debian/Ubuntu:
 
-On Debian/Ubuntu: `apt-get install pkg-config libcurl4-openssl-dev libcjson-dev libsodium-dev`.
+```sh
+sudo apt-get install pkg-config libcurl4-openssl-dev libcjson-dev libsodium-dev
+```
 
-## Getting the source
+Download, check, extract:
 
-It is not on any package registry. The SDK binds the proof kernel, which is built
-from the engine's repository, so the two are checked out side by side — the Makefile looks
-for the engine at `../sawabona`:
+```sh
+V=0.1.0
+T=x86_64-unknown-linux-gnu        # or aarch64-unknown-linux-gnu
+curl -fLO https://github.com/kionowo/sawabona-sdk-c/releases/download/v$V/sawabona-sdk-c-$V-$T.tar.gz
+curl -fLO https://github.com/kionowo/sawabona-sdk-c/releases/download/v$V/SHA256SUMS
+sha256sum -c SHA256SUMS --ignore-missing
+tar -xzf sawabona-sdk-c-$V-$T.tar.gz
+SDK=$PWD/sawabona-sdk-c-$V-$T
+```
+
+```
+sawabona-sdk-c-<version>-<target>/
+  include/sawabona.h                 this SDK
+  include/sawabona_proof.h           the kernel's header
+  lib/libsawabona.a                  this SDK (static)
+  lib/libsawabona_proof_ffi.so       the kernel, shared
+  lib/libsawabona_proof_ffi.a        the kernel, static
+  lib/native-static-libs.txt         system libraries the static kernel needs
+  lib/pkgconfig/sawabona-sdk.pc
+  lib/cmake/SawabonaSdk/             SawabonaSdkConfig.cmake + version file
+  examples/                          sawabona_smoke.c and its CMakeLists.txt
+  LICENSE  NOTICE  README.md  RELEASE-NOTES.md  BUILD-INFO
+```
+
+Compile and link with `pkg-config`:
+
+```sh
+export PKG_CONFIG_PATH=$SDK/lib/pkgconfig
+cc -std=c11 app.c $(pkg-config --cflags --libs sawabona-sdk) -o app
+```
+
+Or with CMake:
+
+```cmake
+find_package(SawabonaSdk 0.1 REQUIRED)
+target_link_libraries(app PRIVATE SawabonaSdk::sawabona)
+```
+
+```sh
+cmake -S . -B build -DCMAKE_PREFIX_PATH=$SDK
+cmake --build build
+```
+
+`examples/sawabona_smoke.c` builds either way. It needs no network and no
+licence: it checks the kernel's golden proof and the signed-entitlement
+known answer, and constructs a client for the hosted engine. The release
+workflow runs exactly these commands against every archive before publishing
+it.
+
+**Shared or static kernel.** Both ways above link the kernel's shared library,
+with an rpath to the archive's `lib/`, so the program runs in place. A program
+shipped elsewhere carries `libsawabona_proof_ffi.so` beside it (and its own
+rpath, for example `-Wl,-rpath,'$ORIGIN'`), or links the static kernel:
+with CMake, `-DSAWABONA_SDK_STATIC_KERNEL=ON` (target
+`SawabonaSdk::proof_ffi_static`); by hand, name the archive and its system
+libraries instead of `-lsawabona_proof_ffi`:
+
+```sh
+cc -std=c11 app.c -I$SDK/include $SDK/lib/libsawabona.a $SDK/lib/libsawabona_proof_ffi.a \
+   $(cat $SDK/lib/native-static-libs.txt) $(pkg-config --libs libcurl libcjson libsodium) -o app
+```
+
+## Supported platforms
+
+| Platform | 0.1.0 |
+|---|---|
+| Linux x86_64, glibc (`x86_64-unknown-linux-gnu`) | release archive; built and tested on Ubuntu 24.04 |
+| Linux arm64, glibc (`aarch64-unknown-linux-gnu`) | release archive; built and tested on Ubuntu 24.04 |
+| macOS | no archive. The kernel is released for macOS, but this SDK's test suite relies on GNU ld's `--wrap` and on LeakSanitizer, which Apple's toolchain does not provide, so it has not been run there. |
+| Windows | no archive. The SDK does not build with MSVC: it uses POSIX interfaces (`unistd.h`, `pthread`, `flock`, `mkstemp`, `arpa/inet.h`, `sys/file.h`) for its cache lock, temporary files and transport. |
+
+The kernel itself loads on glibc 2.28 and later (its release notes give the
+floors); the SDK's static library is compiled on Ubuntu 24.04 and has not
+been tested against an older glibc. musl (Alpine) is not supported.
+
+## Building from a checkout
+
+A C11 compiler, `pkg-config`, the three libraries above, `curl` and
+`sha256sum`. The conformance vectors and the offline token KAT the tests read
+live in the engine's repository, checked out beside this one:
 
 ```sh
 git clone https://github.com/kionowo/sawabona.git
 git clone https://github.com/kionowo/sawabona-sdk-c.git
 cd sawabona-sdk-c
-```
-
-Cloned alone, `make ffi` and `make test` stop at `cd: can't cd to ../sawabona`, and `make` at the missing `include/sawabona_proof.h`, the engine's header that `make ffi` copies. With the engine elsewhere, pass `SAWABONA_FFI_DIR=/path/to/sawabona` to `make`.
-
-## Build & test
-
-```sh
-make ffi     # build the kernel C ABI from ../sawabona
+make ffi     # fetch the released kernel (scripts/fetch-ffi.sh) into third_party/
 make test    # build the SDK and run its test suites (proof parity, trust, cache, revocation, allocator, leak, offline token)
+make test-conformance   # the shared conformance vectors
 make         # build build/libsawabona.a
+make dist    # the release archive for this machine, under dist/
+make consumer-smoke     # build examples/ against that archive, from a clean directory
 ```
 
-Override `SAWABONA_FFI_DIR`, `FFI_TARGET`, `FFI_LIBDIR` if your checkout differs.
+`make ffi` runs `scripts/fetch-ffi.sh 0.1.0`: it downloads the
+`sawabona-proof-ffi` archive for this machine from the engine's release,
+checks that the release's `SHA256SUMS` is the copy pinned in
+`third_party/sawabona-proof-ffi-0.1.0.SHA256SUMS` and that the archive
+matches it, and extracts it to `third_party/sawabona-proof-ffi/`. It copies
+the kernel's header to `include/sawabona_proof.h`.
+
+Where the kernel comes from is `FFI_FROM`:
+
+- `release` (default): as above. `FFI_VERSION` picks the release.
+- `local`: an archive already extracted at `FFI_PREFIX`, used as it is.
+- `engine`: built with cargo (`cargo build -p sawabona-proof-ffi --release`)
+  in the engine checkout, as before the kernel was released, so a Rust
+  toolchain: `make ffi test FFI_FROM=engine`.
+
+The engine checkout is looked for at `../sawabona`; elsewhere, pass
+`SAWABONA_FFI_DIR=/path/to/sawabona`. `make test` reads the offline token KAT
+from it and `make test-conformance` the vectors (or `SAWABONA_VECTORS`).
+`FFI_LIBDIR` and `FFI_INCDIR` can still be set directly.
 
 The two AddressSanitizer tests (`test_allocator`, `test_validate_leak`) run
 under `setarch -R`, which turns address randomisation off, when `setarch` works
@@ -272,6 +369,15 @@ Every SDK checks itself against the same Known-Answer Test,
   room.
 - **cache**: one HMAC-sealed JSON file per license under `cache_dir`, keyed by a
   device hash derived from `product_slug` + hostname.
+
+## Related SDKs
+
+Nine languages share the same kernel and surface; the list is in the engine's
+[SDK index](https://docs.sawabona.dev/SDKS/). The Python, Rust and TypeScript
+SDKs are on PyPI, crates.io and npm. The C, C++ and Ada SDKs are release
+archives on GitHub: the [C++](https://github.com/kionowo/sawabona-sdk-cpp) and
+[Ada](https://github.com/kionowo/sawabona-sdk-ada) SDKs wrap this one, and
+their archives carry it.
 
 ## License
 

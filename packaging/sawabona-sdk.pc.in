@@ -1,0 +1,19 @@
+# Sawabona C SDK, from an extracted release archive: point PKG_CONFIG_PATH at
+# <archive>/lib/pkgconfig. Paths are relative to this file, so the archive
+# works wherever it is extracted.
+#
+# Links the SDK's static library and the kernel's SHARED library, with an
+# rpath to this lib/ directory. A program shipped elsewhere carries
+# libsawabona_proof_ffi beside it, or links the static kernel instead (see the
+# README).
+prefix=${pcfiledir}/../..
+includedir=${prefix}/include
+libdir=${prefix}/lib
+
+Name: sawabona-sdk
+Description: Sawabona C SDK, with the sawabona-proof kernel's C ABI
+URL: https://github.com/kionowo/sawabona-sdk-c
+Version: @VERSION@
+Requires: libcurl libcjson libsodium
+Cflags: -I${includedir}
+Libs: -L${libdir} -lsawabona -lsawabona_proof_ffi -Wl,-rpath,${libdir}
